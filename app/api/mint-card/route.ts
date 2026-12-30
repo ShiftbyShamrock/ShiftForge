@@ -43,9 +43,9 @@ const RPC_ENDPOINTS = [
 // (protects the window between Pinata check and Pinata marker write)
 const mintingInProgress = new Set<string>();
 
-// Payment-signature locks auto-expire (3 min) so a failed attempt can never block a retry forever.
+// Payment-signature locks auto-expire (60s) so a failed/timed-out attempt can never block a retry for long.
 const paymentLocks = new Map<string, number>();
-const PAYMENT_LOCK_MS = 3 * 60 * 1000;
+const PAYMENT_LOCK_MS = 60 * 1000;
 function isPaymentLocked(sig: string): boolean {
   const t = paymentLocks.get(sig);
   if (!t) return false;
@@ -526,6 +526,7 @@ export async function POST(request: Request) {
     if (sourceNft && pinataJwt) {
       // Check in-memory lock first (race condition protection)
       if (mintingInProgress.has(sourceNft)) {
+        paymentLocks.delete(paymentLockKey);
         return NextResponse.json(
           { error: 'This NFT is currently being forged. Please wait for the mint to complete.' },
           { status: 409 }
@@ -544,6 +545,7 @@ export async function POST(request: Request) {
         if (checkRes.ok) {
           const checkData = await checkRes.json();
           if ((checkData.rows?.length ?? 0) > 0) {
+            paymentLocks.delete(paymentLockKey);
             return NextResponse.json(
               { error: 'This NFT has already been forged into a SHIFT Playable card.' },
               { status: 400 }
@@ -590,6 +592,8 @@ export async function POST(request: Request) {
         imageUrl = `https://gateway.pinata.cloud/ipfs/${pinataImageData.IpfsHash}`;
       } catch (err: any) {
         console.error('Failed to pin card image to Pinata:', err);
+        if (sourceNft) mintingInProgress.delete(sourceNft);
+        paymentLocks.delete(paymentLockKey);
         return NextResponse.json(
           { error: `IPFS Image upload failed: ${err.message}` },
           { status: 500 }
@@ -687,6 +691,8 @@ export async function POST(request: Request) {
       metadataUrl = `https://gateway.pinata.cloud/ipfs/${pinataMetaData.IpfsHash}`;
     } catch (err: any) {
       console.error('Failed to pin card metadata to Pinata:', err);
+      if (sourceNft) mintingInProgress.delete(sourceNft);
+      paymentLocks.delete(paymentLockKey);
       return NextResponse.json(
         { error: `IPFS Metadata upload failed: ${err.message}` },
         { status: 500 }
