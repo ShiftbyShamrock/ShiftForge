@@ -104,24 +104,35 @@ export async function POST(request: Request) {
 
   let lastStatus = 502;
   for (const url of upstreamUrls()) {
-    try {
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Origin: 'https://www.shiftforge.io' },
-        body: forward,
-        signal: AbortSignal.timeout(20000),
-      });
-      if (res.ok) {
-        const text = await res.text();
-        return new Response(text, {
-          status: 200,
-          headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+    const headerAttempts: Record<string, string>[] = url.includes('helius-rpc.com')
+      ? [
+          { 'Content-Type': 'application/json', Origin: 'https://www.shiftforge.io' },
+          { 'Content-Type': 'application/json' },
+        ]
+      : [{ 'Content-Type': 'application/json' }];
+
+    for (const headers of headerAttempts) {
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers,
+          body: forward,
+          signal: AbortSignal.timeout(20000),
         });
+        if (res.ok) {
+          const text = await res.text();
+          return new Response(text, {
+            status: 200,
+            headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+          });
+        }
+        lastStatus = res.status;
+        console.warn(`[rpc proxy] upstream ${res.status}; trying next endpoint`);
+        if (res.status !== 403) break;
+      } catch (err: any) {
+        console.warn('[rpc proxy] upstream error:', err?.message || err);
+        break;
       }
-      lastStatus = res.status;
-      console.warn(`[rpc proxy] upstream ${res.status}; trying next endpoint`);
-    } catch (err: any) {
-      console.warn('[rpc proxy] upstream error:', err?.message || err);
     }
   }
 
