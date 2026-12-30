@@ -60,7 +60,7 @@ async function runWithRpcFallback<T>(queryFn: (conn: Connection) => Promise<T>):
       const conn = new Connection(rpcUrl, {
         commitment: 'confirmed',
         ...(rpcUrl.includes('helius-rpc.com') ? { httpHeaders: { Origin: 'https://www.shiftforge.io' } } : {}),
-        confirmTransactionInitialTimeout: 120000,
+        confirmTransactionInitialTimeout: 45000,
         fetchMiddleware: (url, options, fetch) => {
           // Retry individual RPC calls up to 3 times on transient network errors
           const attemptFetch = async (attempt: number): Promise<any> => {
@@ -78,6 +78,30 @@ async function runWithRpcFallback<T>(queryFn: (conn: Connection) => Promise<T>):
           return attemptFetch(1);
         },
       });
+      // Replace WebSocket-based confirmTransaction with HTTP polling to avoid serverless `ws error: 403` hangs
+      conn.confirmTransaction = (async (strategy: any, commitment: any = 'confirmed') => {
+        const sig = typeof strategy === 'string' ? strategy : strategy?.signature;
+        if (!sig) throw new Error('Missing transaction signature for confirmation');
+        const deadline = Date.now() + 45_000;
+        while (Date.now() < deadline) {
+          const stRes = await conn.getSignatureStatuses([sig], { searchTransactionHistory: false });
+          const st = stRes?.value?.[0];
+          if (st) {
+            if (st.err) {
+              return { context: stRes.context, value: { err: st.err } };
+            }
+            const ok =
+              commitment === 'finalized'
+                ? st.confirmationStatus === 'finalized'
+                : st.confirmationStatus === 'confirmed' || st.confirmationStatus === 'finalized';
+            if (ok) {
+              return { context: stRes.context, value: { err: null } };
+            }
+          }
+          await new Promise((r) => setTimeout(r, 1200));
+        }
+        throw new Error(`Transaction ${sig} confirmation timed out after 45s`);
+      }) as any;
       return await queryFn(conn);
     } catch (err: any) {
       console.warn(`RPC call failed on ${rpcUrl}: ${err.message || err}. Trying next endpoint...`);
