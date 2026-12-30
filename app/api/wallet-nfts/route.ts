@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { Connection, PublicKey } from '@solana/web3.js';
 import { checkRateLimit, getClientIp, isValidSolanaAddress } from '@/lib/security';
 
 // Fallback registry for popular verified collection names to bypass Helius DAS join lag
@@ -104,14 +105,151 @@ function redact(url: string): string {
 
 // ── Helius DAS ─────────────────────────────────────────────────────────────────
 async function das(url: string, id: string, method: string, params: unknown): Promise<any> {
-  const res = await fetch(url, {
+  const payload = JSON.stringify({ jsonrpc: '2.0', id, method, params });
+  let res = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Origin: 'https://www.shiftforge.io' },
-    body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+    body: payload,
     signal: AbortSignal.timeout(HELIUS_TIMEOUT_MS),
   });
+  if (res.status === 403) {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: payload,
+      signal: AbortSignal.timeout(HELIUS_TIMEOUT_MS),
+    });
+  }
   if (!res.ok) throw new Error(`Helius ${method} failed: ${res.status}`);
   return res.json();
+}
+
+// ── Standard Solana RPC fallback (when Helius DAS is unavailable/403) ──────────
+const TOKEN_PROGRAM_ID = new PublicKey('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA');
+const TOKEN_2022_PROGRAM_ID = new PublicKey('TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb');
+const METAPLEX_METADATA_PROGRAM_ID = new PublicKey('metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s');
+
+function readBorshString(buf: Buffer, offset: number): { value: string; next: number } | null {
+  if (offset + 4 > buf.length) return null;
+  const len = buf.readUInt32LE(offset);
+  const start = offset + 4;
+  const end = start + len;
+  if (len > 1024 || end > buf.length) return null;
+  const value = buf.subarray(start, end).toString('utf8').replace(/\0/g, '').trim();
+  return { value, next: end };
+}
+
+function parseMetaplexMetadata(data: Buffer): { name: string; symbol: string; uri: string } | null {
+  // Layout: 1 byte key + 32 bytes updateAuthority + 32 bytes mint = 65
+  if (data.length < 70) return null;
+  const n = readBorshString(data, 65);
+  if (!n) return null;
+  const s = readBorshString(data, n.next);
+  if (!s) return null;
+  const u = readBorshString(data, s.next);
+  if (!u) return null;
+  return { name: n.value, symbol: s.value, uri: u.value };
+}
+
+function normalizeIpfsUri(uri: string): string {
+  if (!uri) return '';
+  if (uri.startsWith('ipfs://')) return `https://ipfs.io/ipfs/${uri.slice(7)}`;
+  if (uri.startsWith('ar://')) return `https://arweave.net/${uri.slice(5)}`;
+  return uri;
+}
+
+async function fetchNftsViaRpcFallback(wallet: string, forgedMints: Set<string>) {
+  const ownerPk = new PublicKey(wallet);
+  const rpcEndpoints = [
+    process.env.RPC_URL && !process.env.RPC_URL.includes('helius-rpc.com') ? process.env.RPC_URL : '',
+    'https://api.mainnet-beta.solana.com',
+  ].filter(Boolean);
+
+  let mints: string[] = [];
+  let activeConn: Connection | null = null;
+
+  for (const ep of rpcEndpoints) {
+    try {
+      const conn = new Connection(ep, { commitment: 'confirmed' });
+      const [splRes, t22Res] = await Promise.all([
+        conn.getParsedTokenAccountsByOwner(ownerPk, { programId: TOKEN_PROGRAM_ID }),
+        conn.getParsedTokenAccountsByOwner(ownerPk, { programId: TOKEN_2022_PROGRAM_ID }).catch(() => ({ value: [] })),
+      ]);
+      const seen = new Set<string>();
+      for (const acc of [...splRes.value, ...t22Res.value]) {
+        const info = (acc.account.data as any)?.parsed?.info;
+        const amt = info?.tokenAmount;
+        if (amt && amt.decimals === 0 && Number(amt.amount) >= 1 && info?.mint) {
+          if (!seen.has(info.mint)) {
+            seen.add(info.mint);
+            mints.push(info.mint);
+          }
+        }
+      }
+      activeConn = conn;
+      break;
+    } catch (err: any) {
+      console.warn(`[wallet-nfts] RPC fallback failed on ${ep}:`, err?.message || err);
+    }
+  }
+
+  if (!activeConn) return null;
+  if (mints.length === 0) return [];
+
+  const targetMints = mints.slice(0, 60);
+  const pdas = targetMints.map(
+    (m) =>
+      PublicKey.findProgramAddressSync(
+        [Buffer.from('metadata'), METAPLEX_METADATA_PROGRAM_ID.toBuffer(), new PublicKey(m).toBuffer()],
+        METAPLEX_METADATA_PROGRAM_ID,
+      )[0],
+  );
+
+  const metaAccounts = await activeConn.getMultipleAccountsInfo(pdas).catch(() => new Array(pdas.length).fill(null));
+  const parsedList = targetMints.map((mint, idx) => {
+    const acc = metaAccounts[idx];
+    const parsed = acc?.data ? parseMetaplexMetadata(Buffer.from(acc.data)) : null;
+    return { mint, parsed };
+  });
+
+  const results = await Promise.all(
+    parsedList.map(async ({ mint, parsed }) => {
+      let image = '';
+      let collName = '';
+      let desc = '';
+      const jsonUri = parsed?.uri ? normalizeIpfsUri(parsed.uri) : '';
+      if (jsonUri && /^https?:\/\//i.test(jsonUri)) {
+        try {
+          const r = await fetch(jsonUri, { signal: AbortSignal.timeout(3500) });
+          if (r.ok) {
+            const j = await r.json();
+            image = normalizeIpfsUri(String(j?.image || ''));
+            collName = String(j?.collection?.name || j?.collection?.family || '');
+            desc = String(j?.description || '');
+          }
+        } catch {
+          // ignore off-chain metadata fetch timeout
+        }
+      }
+
+      const isShift = parsed?.symbol === 'SHIFT' || desc === 'Forged Shift Playable';
+      const collectionName = isShift
+        ? 'SHIFT Card Game'
+        : collName || parsed?.symbol || 'Other';
+
+      return {
+        mint,
+        name: parsed?.name || mint.slice(0, 8) + '…',
+        image,
+        collection: '',
+        collectionName,
+        interface: 'V1_NFT',
+        forged: forgedMints.has(mint),
+      };
+    }),
+  );
+
+  return results;
 }
 
 function fetchAssetsPage(url: string, owner: string, page: number): Promise<any[]> {
@@ -188,6 +326,15 @@ export async function POST(request: Request) {
       }
     }
     if (!heliusUrl) {
+      const forgedMints = await forgedPromise;
+      const rpcNfts = await fetchNftsViaRpcFallback(wallet, forgedMints).catch(() => null);
+      if (rpcNfts !== null) {
+        console.log(`[wallet-nfts] Served ${rpcNfts.length} NFTs via Solana RPC fallback`);
+        return NextResponse.json(
+          { nfts: rpcNfts, total: rpcNfts.length, resolvedOwner: null },
+          { headers: { 'Cache-Control': 'private, no-store' } },
+        );
+      }
       return NextResponse.json(
         { error: authRejected ? 'NFT service key was rejected by the provider (update HELIUS_API_KEY and redeploy).' : 'NFT service is busy. Please try again in a moment.', code: authRejected ? 'provider_auth' : 'provider_busy' },
         { status: 502 },
