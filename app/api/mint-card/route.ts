@@ -33,10 +33,11 @@ import { checkRateLimit, getClientIp, isValidSolanaAddress } from '@/lib/securit
 const SHIFT_TOKEN_MINT = process.env.SHIFT_TOKEN_MINT || 'GG1HVvRUMeE3behg1zrXKTT3dwinGhZeWHPJekSCqiqA';
 const CULTURE_TOKEN_MINT = 'BtpQ3WZsA5rpA45iNWxQJ9djSurnXhrDYMYnyNc1LDrK';
 const RPC_ENDPOINTS = [
-  process.env.RPC_URL || 'https://api.mainnet-beta.solana.com',
+  process.env.RPC_URL ||
+    (process.env.HELIUS_API_KEY ? `https://mainnet.helius-rpc.com/?api-key=${process.env.HELIUS_API_KEY}` : ''),
+  'https://solana-rpc.publicnode.com',
   'https://api.mainnet-beta.solana.com',
-  'https://solana-mainnet.g.allnodes.com',
-];
+].filter((u, i, a) => Boolean(u) && a.indexOf(u) === i);
 
 // In-memory lock set to prevent race condition duplicate mints
 // (protects the window between Pinata check and Pinata marker write)
@@ -58,7 +59,7 @@ async function runWithRpcFallback<T>(queryFn: (conn: Connection) => Promise<T>):
     try {
       const conn = new Connection(rpcUrl, {
         commitment: 'confirmed',
-        httpHeaders: { Origin: 'https://www.shiftforge.io' },
+        ...(rpcUrl.includes('helius-rpc.com') ? { httpHeaders: { Origin: 'https://www.shiftforge.io' } } : {}),
         confirmTransactionInitialTimeout: 120000,
         fetchMiddleware: (url, options, fetch) => {
           // Retry individual RPC calls up to 3 times on transient network errors
@@ -635,6 +636,12 @@ export async function POST(request: Request) {
     }
 
     try {
+      if (!card.ownership || typeof card.ownership !== 'object') card.ownership = {};
+      card.ownership.wallet = wallet;
+      card.ownership.chain = 'solana';
+      card.ownership.verified = true;
+      card.ownership.note = 'Verified on-chain at mint.';
+
       metaplexMetadata = toMetaplexMetadata(card);
 
       // Brand all Forge-minted NFTs

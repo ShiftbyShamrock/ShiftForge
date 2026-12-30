@@ -18,12 +18,15 @@ const SOL_MINT_FEE = 0.13;
 const CULTURE_MINT_FEE = 1000000;
 
 // Server-side RPC endpoints (used privately to query balances)
-const SERVER_RPC_URL = process.env.RPC_URL || 'https://api.mainnet-beta.solana.com';
+const SERVER_RPC_URL =
+  process.env.RPC_URL ||
+  (process.env.HELIUS_API_KEY ? `https://mainnet.helius-rpc.com/?api-key=${process.env.HELIUS_API_KEY}` : '') ||
+  'https://solana-rpc.publicnode.com';
 const RPC_ENDPOINTS = [
   SERVER_RPC_URL,
+  'https://solana-rpc.publicnode.com',
   'https://api.mainnet-beta.solana.com',
-  'https://solana-mainnet.g.allnodes.com',
-];
+].filter((u, i, a) => Boolean(u) && a.indexOf(u) === i);
 
 // Client RPC: same-origin proxy (/api/rpc) that forwards to the private RPC server-side, so the browser
 // never sees a provider key and doesn't depend on the public RPC (which blocks browser origins).
@@ -33,7 +36,11 @@ async function runWithRpcFallback<T>(queryFn: (conn: Connection) => Promise<T>):
   let lastError: any = null;
   for (const rpcUrl of RPC_ENDPOINTS) {
     try {
-      const conn = new Connection(rpcUrl, { commitment: 'confirmed', httpHeaders: { Origin: 'https://www.shiftforge.io' } });
+      const opts: any = { commitment: 'confirmed' };
+      if (rpcUrl.includes('helius-rpc.com')) {
+        opts.httpHeaders = { Origin: 'https://www.shiftforge.io' };
+      }
+      const conn = new Connection(rpcUrl, opts);
       return await queryFn(conn);
     } catch (err: any) {
       console.warn(`RPC call failed on ${rpcUrl}: ${err.message || err}. Trying next endpoint...`);

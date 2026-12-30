@@ -4293,6 +4293,32 @@
           playMintSound();
           if((res.minted || res.success) && res.mintAddress){
             setMint('✓ Minted! Card added to your "SHIFT Card Game" collectibles folder: ' + esc(res.mintAddress), 'ok');
+            // Mark card as verified on-chain after successful mint and refresh card + badge UI
+            if(typeof cardData === 'object' && cardData){
+              if(!cardData.ownership) cardData.ownership = {};
+              cardData.ownership.wallet = wallet ? wallet.address : cardData.ownership.wallet;
+              cardData.ownership.chain = (wallet && wallet.chain) || cardData.ownership.chain || 'solana';
+              cardData.ownership.nft = res.mintAddress;
+              cardData.ownership.verified = true;
+              cardData.ownership.note = 'Verified on-chain: minted to ' + (cardData.ownership.wallet || 'wallet') + ' (' + res.mintAddress + ').';
+              try { drawCard(cardData, cardData.ascended ? 1 : 0); } catch(e){}
+              var ownBtn = $('ownRecordBtn');
+              if(ownBtn){
+                ownBtn.style.background = 'rgba(47,189,141,0.12)';
+                ownBtn.style.borderColor = 'rgba(47,189,141,0.35)';
+                ownBtn.style.color = '#2fbd8d';
+                ownBtn.innerHTML = '<span>🛡️</span> ✓ VERIFIED ON-CHAIN (' + esc(cardData.ownership.chain) + ') <span style="font-size:10px; opacity:0.8; margin-left:4px;">▼ View Record</span>';
+              }
+              var ownPop = $('ownPopupContent');
+              if(ownPop){
+                var updatedOwnJson = JSON.stringify({ wallet: cardData.ownership.wallet || 'not connected', nft: cardData.ownership.nft || '', cardId: cardData.ownership.cardId || '' }, null, 2);
+                ownPop.innerHTML =
+                  '<div class="forge-hit" style="margin-bottom:8px; font-size:13px;">' +
+                    '<b>Status:</b> ✓ VERIFIED ON-CHAIN (' + esc(cardData.ownership.chain) + ')<br>' + esc(cardData.ownership.note) +
+                  '</div>' +
+                  '<div class="code-block" style="font-size:12px; line-height:1.5;">' + esc(updatedOwnJson) + '</div>';
+              }
+            }
             // Mark this NFT as forged in the grid so it can't be minted again
             var forgedMint = selectedNftMint;
             if(forgedMint){
