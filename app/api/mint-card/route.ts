@@ -715,10 +715,17 @@ export async function POST(request: Request) {
       const displayName = (card.name || 'SHIFT Card').substring(0, 32);
 
       // Pre-generate the mint Keypair so we know the mint address even if the SDK's post-mint fetch fails due to node propagation delay
-      const mintKeypair = Keypair.generate();
+      let mintKeypair = Keypair.generate();
       mintAddress = mintKeypair.publicKey.toBase58();
 
       const { nft } = await runWithRpcFallback(async (conn) => {
+        // Guard against retrying `create` on a second RPC when the first RPC already landed the mint on-chain
+        const alreadyCreated = await conn.getAccountInfo(mintKeypair.publicKey).catch(() => null);
+        if (alreadyCreated) {
+          console.log(`Mint ${mintAddress} already exists on-chain from previous RPC attempt; skipping duplicate create.`);
+          return { nft: { address: mintKeypair.publicKey } } as any;
+        }
+
         const metaplex = Metaplex.make(conn).use(keypairIdentity(mintAuthorityKeypair));
         
         // Use custom storage driver to return metadata from memory without external network requests
@@ -774,7 +781,22 @@ export async function POST(request: Request) {
           createInput.collectionAuthority = mintAuthorityKeypair;
         }
 
-        return await metaplex.nfts().create(createInput);
+        try {
+          return await metaplex.nfts().create(createInput);
+        } catch (createErr: any) {
+          const msg = String(createErr?.message || '');
+          if (msg.includes('0xc7') || msg.includes('Expected account to be uninitialized')) {
+            const existsNow = await conn.getAccountInfo(mintKeypair.publicKey).catch(() => null);
+            if (existsNow) {
+              console.log(`Mint ${mintAddress} landed on-chain despite 0xc7 on retry; returning existing mint.`);
+              return { nft: { address: mintKeypair.publicKey } } as any;
+            }
+            // Account does not exist on-chain yet; rotate to a fresh mint keypair for the next RPC
+            mintKeypair = Keypair.generate();
+            mintAddress = mintKeypair.publicKey.toBase58();
+          }
+          throw createErr;
+        }
       });
 
       // If fetch succeeds immediately, update mintAddress just in case
